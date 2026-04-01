@@ -1,0 +1,175 @@
+"""
+Boiler Controller – FusionSolar → Shelly Pro 3
+Legge il surplus FV e comanda il relè Shelly via HTTP.
+"""
+
+import requests
+import logging
+import os
+from datetime import datetime
+
+# ─────────────────────────────────────────────
+#  CONFIGURAZIONE (da variabili d'ambiente GitHub Secrets)
+# ─────────────────────────────────────────────
+
+FUSIONSOLAR_USER     = os.environ.get("FUSIONSOLAR_USER", "DaniloAPI")
+FUSIONSOLAR_PASSWORD = os.environ.get("FUSIONSOLAR_PASSWORD", "Curt123*")
+FUSIONSOLAR_DOMAIN   = "eu5.fusionsolar.huawei.com"
+
+SHELLY_IP    = os.environ.get("SHELLY_IP", "192.168.0.58")
+SHELLY_RELAY = 0
+
+SOGLIA_ON_KW  = 2.0
+SOGLIA_OFF_KW = 2.0
+
+# ─────────────────────────────────────────────
+#  LOGGING
+# ─────────────────────────────────────────────
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S"
+)
+log = logging.getLogger(__name__)
+
+BASE_URL = f"https://{FUSIONSOLAR_DOMAIN}/thirdData"
+
+# ─────────────────────────────────────────────
+#  FUSIONSOLAR
+# ─────────────────────────────────────────────
+
+def fusionsolar_login(session):
+    try:
+        r = session.post(
+            f"{BASE_URL}/login",
+            json={"userName": FUSIONSOLAR_USER, "systemCode": FUSIONSOLAR_PASSWORD},
+            timeout=15
+        )
+        r.raise_for_status()
+        data = r.json()
+        if data.get("success"):
+            log.info("Login FusionSolar OK")
+            return True
+        log.error(f"Login fallito: {data.get('failCode')} – {data.get('message')}")
+    except Exception as e:
+        log.error(f"Errore login: {e}")
+    return False
+
+def get_plant_list(session):
+    try:
+        r = session.post(f"{BASE_URL}/getStationList", json={}, timeout=15)
+        r.raise_for_status()
+        data = r.json()
+        if data.get("success"):
+            return data.get("data", [])
+    except Exception as e:
+        log.error(f"Errore getStationList: {e}")
+    return []
+
+def get_surplus_kw(session, station_code):
+    try:
+        r = session.post(
+            f"{BASE_URL}/getStationRealKpi",
+            json={"stationCodes": station_code},
+            timeout=15
+        )
+        r.raise_for_status()
+        data = r.json()
+        if not data.get("success"):
+            log.error(f"getStationRealKpi fallito: {data}")
+            return None
+
+        kpi        = data["data"][0]["dataItemMap"]
+        produzione = float(kpi.get("activePower", 0) or 0)
+        consumo    = float(kpi.get("totalLoadActivePower", 0) or 0)
+        export_pw  = float(kpi.get("totalFeedInPower", 0) or 0)
+        surplus    = export_pw if export_pw != 0 else (produzione - consumo)
+
+        log.info(f"Produzione: {produzione:.2f} kW | Consumo: {consumo:.2f} kW | Surplus: {surplus:.2f} kW")
+        return surplus
+
+    except Exception as e:
+        log.error(f"Errore getStationRealKpi: {e}")
+        return None
+
+# ─────────────────────────────────────────────
+#  SHELLY
+# ─────────────────────────────────────────────
+
+def shelly_get_state():
+    try:
+        r = requests.get(
+            f"http://{SHELLY_IP}/rpc/Switch.GetStatus",
+            params={"id": SHELLY_RELAY},
+            timeout=5
+        )
+        r.raise_for_status()
+        state = r.json().get("output", False)
+        log.info(f"Shelly stato: {'ON' if state else 'OFF'}")
+        return state
+    except Exception as e:
+        log.error(f"Errore lettura Shelly: {e}")
+        return None
+
+def shelly_set_relay(accendi):
+    azione = "ON" if accendi else "OFF"
+    try:
+        r = requests.post(
+            f"http://{SHELLY_IP}/rpc/Switch.Set",
+            json={"id": SHELLY_RELAY, "on": accendi},
+            timeout=5
+        )
+        r.raise_for_status()
+        log.info(f"Shelly → {azione} ✓")
+        return True
+    except Exception as e:
+        log.error(f"Errore comando Shelly {azione}: {e}")
+        return False
+
+# ─────────────────────────────────────────────
+#  MAIN
+# ─────────────────────────────────────────────
+
+def main():
+    log.info("=" * 50)
+    log.info(f"Avvio – {datetime.now().strftime('%d/%m/%Y %H:%M')}")
+
+    with requests.Session() as session:
+
+        if not fusionsolar_login(session):
+            log.error("Login FusionSolar fallito. Uscita.")
+            return
+
+        plants = get_plant_list(session)
+        if not plants:
+            log.error("Nessun impianto trovato.")
+            return
+
+        station_code = plants[0]["stationCode"]
+        log.info(f"Impianto: {plants[0].get('stationName', station_code)}")
+
+        surplus = get_surplus_kw(session, station_code)
+        if surplus is None:
+            log.error("Surplus non disponibile. Nessuna azione.")
+            return
+
+        stato = shelly_get_state()
+
+        if surplus >= SOGLIA_ON_KW:
+            log.info(f"Surplus {surplus:.2f} kW >= {SOGLIA_ON_KW} kW → ACCENDO")
+            if stato is not True:
+                shelly_set_relay(True)
+            else:
+                log.info("Già acceso.")
+        else:
+            log.info(f"Surplus {surplus:.2f} kW < {SOGLIA_OFF_KW} kW → SPENGO")
+            if stato is not False:
+                shelly_set_relay(False)
+            else:
+                log.info("Già spento.")
+
+    log.info("Ciclo completato.")
+
+if __name__ == "__main__":
+    main()
